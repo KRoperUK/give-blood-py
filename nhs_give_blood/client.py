@@ -280,11 +280,17 @@ class GiveBloodClient:
         """
         url = f"{self._base_url}{path}"
         may_retry = method.upper() in _SAFE_METHODS or retry_non_idempotent
-        attempts = self._max_retries if may_retry else 1
+        transient_attempts = self._max_retries if may_retry else 1
+        # One pass on top of the transient-retry budget is reserved for a single
+        # post-refresh replay. A 401 means the request was rejected, not executed,
+        # so replaying it once is safe even for a write — but it must not consume a
+        # transient-retry attempt, or a write (budget of 1) never gets replayed.
+        attempts = transient_attempts + 1
+        transient_attempt = 0
         refreshed = False
         last_error: Exception | None = None
 
-        for attempt in range(attempts):
+        for _ in range(attempts):
             token: str | None = None
             if authenticated:
                 async with self._auth_lock:
@@ -312,8 +318,11 @@ class GiveBloodClient:
                         code = body.get("code") if isinstance(body, dict) else None
                         if code == TOKEN_EXPIRED_CODE or code is None:
                             # Mirrors the app's interceptor: refresh once, then
-                            # replay. Only once, so a server that always 401s
-                            # can't spin.
+                            # replay. Only once (``refreshed`` guards it), so a
+                            # server that always 401s can't spin. The replay runs
+                            # for any method, including writes, because a 401 was
+                            # never executed — and it uses the reserved extra pass
+                            # rather than a transient-retry attempt.
                             refreshed = True
                             async with self._auth_lock:
                                 await self._auth.refresh()
@@ -323,17 +332,18 @@ class GiveBloodClient:
                     if response.status in (401, 403):
                         raise classify_auth_error(response.status, body)
 
-                    if response.status in RETRYABLE_STATUS and attempt < attempts - 1:
-                        delay = self._backoff(attempt, response.headers.get("Retry-After"))
+                    if response.status in RETRYABLE_STATUS and transient_attempt < transient_attempts - 1:
+                        delay = self._backoff(transient_attempt, response.headers.get("Retry-After"))
                         _LOGGER.debug(
                             "%s %s returned %s; retrying in %.1fs (attempt %s/%s)",
                             method,
                             path,
                             response.status,
                             delay,
-                            attempt + 1,
-                            attempts,
+                            transient_attempt + 1,
+                            transient_attempts,
                         )
+                        transient_attempt += 1
                         await asyncio.sleep(delay)
                         continue
 
@@ -341,9 +351,10 @@ class GiveBloodClient:
 
             except (aiohttp.ClientError, TimeoutError) as err:
                 last_error = err
-                if attempt < attempts - 1 and may_retry:
-                    delay = self._backoff(attempt, None)
+                if transient_attempt < transient_attempts - 1 and may_retry:
+                    delay = self._backoff(transient_attempt, None)
                     _LOGGER.debug("%s %s failed (%s); retrying in %.1fs", method, path, err, delay)
+                    transient_attempt += 1
                     await asyncio.sleep(delay)
                     continue
                 raise GiveBloodConnectionError(f"{method} {path} failed: {err}") from err
