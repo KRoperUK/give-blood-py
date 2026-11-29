@@ -258,6 +258,38 @@ class TestTokenExpiryHandling:
         with pytest.raises(GiveBloodInvalidCredentialsError):
             await authed_client.async_get_account_details()
 
+    async def test_a_write_is_replayed_after_a_refresh(
+        self, session: aiohttp.ClientSession, aresponses: ResponsesMockServer
+    ) -> None:
+        """A write that 401s must still refresh once and replay.
+
+        Writes are not retried on transient failures (a replayed booking could
+        duplicate an appointment), but a 401 means the request was rejected, not
+        executed, so the single post-refresh replay has to run for writes too.
+        ``max_retries=1`` leaves no transient budget, proving the replay comes
+        from the reserved pass rather than from retry slack.
+        """
+        import time as _time
+
+        client = GiveBloodClient(
+            session,
+            base_url=TEST_BASE_URL,
+            token_bundle=TokenBundle(access_token=make_jwt(), refresh_token="r", expires_at=_time.time() + 3600),
+            max_retries=1,
+        )
+        aresponses.add(TEST_HOST, EP_APPOINTMENT_BOOK, "POST", json_response({"code": "TOKEN_EXPIRED"}, status=401))
+        aresponses.add(TEST_HOST, EP_REFRESH, "POST", json_response({"accessToken": make_jwt()}))
+        aresponses.add(TEST_HOST, EP_APPOINTMENT_BOOK, "POST", json_response({"success": True}))
+
+        result = await client.async_book_appointment(
+            session_id="S1",
+            session_date=date(2099, 1, 1),
+            session_time="T1030",
+            venue_id="V1",
+        )
+
+        assert result == {"success": True}
+
 
 class TestRetries:
     """Retry policy: transient statuses on safe methods only."""
