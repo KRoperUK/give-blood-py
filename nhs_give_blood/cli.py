@@ -1,8 +1,7 @@
 """Command line interface for the NHS Give Blood client.
 
-Read commands run unattended. Write commands (``book``, ``cancel``,
-``reschedule``) change a real NHS appointment and refuse to run without
-``--yes``.
+Read commands run unattended. Write commands (``book``, ``cancel``) change a
+real NHS appointment and refuse to run without ``--yes``.
 
 Credentials come from the environment (``NHS_GIVE_BLOOD_EMAIL`` /
 ``NHS_GIVE_BLOOD_PASSWORD``, optionally via a ``.env``) or ``--email`` /
